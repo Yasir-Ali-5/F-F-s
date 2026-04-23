@@ -1,0 +1,212 @@
+//+------------------------------------------------------------------+
+//| Sequential Chain EA v4                                          |
+//| Rule: Every pending fill → place next pending immediately       |
+//| Stop: Any TP hit → close all positions + delete pending + stop  |
+//| No SL. Lot increases: 0.01, 0.02, 0.03...                       |
+//+------------------------------------------------------------------+
+#property strict
+
+input double StartLot  = 0.01;
+input double TP_Points = 500;
+input double BasePrice = 4750;   // ← only this input needed
+input string TypesInput = "BUY,SELL,BUY,SELL,BUY,SELL,BUY,SELL,BUY,SELL,BUY,SELL,BUY,SELL,BUY,SELL,BUY,SELL,BUY,SELL";
+
+double Prices[];
+int    Types[];
+int    totalSteps = 0;
+int    nextStep   = 0;
+bool   chainDone  = false;
+
+//+------------------------------------------------------------------+
+void ParseInputs()
+{
+   // Offsets matching your formula exactly:
+   // [Base, Base-2, Base-0.20, Base-1.80, Base-0.40, Base-1.60,
+   //  Base-0.60, Base-1.40, Base-0.80, Base-1.20, Base-1.00, Base-1.00,
+   //  Base-1.20, Base-0.80, Base-1.40, Base-0.60, Base-1.60, Base-0.40,
+   //  Base-1.80, Base-0.20]
+
+   double offsets[20] = {0, -2, -0.20, -1.80, -0.40, -1.60,
+                         -0.60, -1.40, -0.80, -1.20,
+                         -1.20, -0.80, -1.40, -0.60, -1.60, -0.40,
+                         -1.80, -0.20};
+
+  // string types[20] = {"BUY","SELL","BUY","SELL","BUY","SELL","BUY","SELL","BUY","SELL",
+  //                      "BUY","SELL","BUY","SELL","BUY","SELL","BUY","SELL","BUY","SELL"};
+                        
+   string types[20] = {"SELL","BUY","SELL","BUY","SELL","BUY","SELL","BUY","SELL",
+                        "BUY","SELL","BUY","SELL","BUY","SELL","BUY","SELL","BUY","SELL","BUY"};
+
+   totalSteps = 20;
+   ArrayResize(Prices, totalSteps);
+   ArrayResize(Types,  totalSteps);
+
+   for(int i = 0; i < totalSteps; i++)
+   {
+      Prices[i] = NormalizeDouble(BasePrice + offsets[i], _Digits);
+      Types[i]  = (types[i] == "BUY") ? 1 : -1;
+      Print("Step ", i+1, " | Price: ", Prices[i], " | Type: ", types[i]);
+   }
+
+   Print("Parsed ", totalSteps, " steps from BasePrice: ", BasePrice);
+}
+
+//+------------------------------------------------------------------+
+void PlaceNext()
+{
+   if(chainDone)  return;
+   if(nextStep >= totalSteps)
+   {
+      Print("All ", totalSteps, " steps placed. Chain complete.");
+      chainDone = true;
+      return;
+   }
+
+   double lot   = NormalizeDouble(StartLot * (nextStep + 1), 2);
+   double price = Prices[nextStep];
+   int    type  = Types[nextStep];
+   double bid   = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   ENUM_ORDER_TYPE ot;
+   if(type == 1)
+      ot = (price > ask) ? ORDER_TYPE_BUY_STOP : ORDER_TYPE_BUY_LIMIT;
+   else
+      ot = (price < bid) ? ORDER_TYPE_SELL_STOP : ORDER_TYPE_SELL_LIMIT;
+
+   double tp = (type == 1)
+               ? NormalizeDouble(price + TP_Points * _Point, _Digits)
+               : NormalizeDouble(price - TP_Points * _Point, _Digits);
+
+   MqlTradeRequest req;
+   MqlTradeResult  res;
+   ZeroMemory(req);
+   ZeroMemory(res);
+   req.action    = TRADE_ACTION_PENDING;
+   req.symbol    = _Symbol;
+   req.volume    = lot;
+   req.type      = ot;
+   req.price     = price;
+   req.tp        = tp;
+   req.sl        = 0;
+   req.deviation = 10;
+   req.magic     = 202601;
+   req.comment   = "Chain_" + IntegerToString(nextStep + 1);
+
+   bool ok = OrderSend(req, res);
+   if(ok && (res.retcode == TRADE_RETCODE_DONE || res.retcode == TRADE_RETCODE_PLACED))
+   {
+      Print("Placed step ", nextStep+1, "/", totalSteps,
+            " | ", EnumToString(ot),
+            " | Lot: ", lot,
+            " | Price: ", price,
+            " | TP: ", tp);
+      nextStep++;
+   }
+   else
+   {
+      Print("FAILED step ", nextStep+1,
+            " | RetCode: ", res.retcode, " | ", res.comment);
+   }
+}
+
+//+------------------------------------------------------------------+
+void CloseAllAndStop()
+{
+   Print("TP Hit — closing all & stopping.");
+   chainDone = true;
+
+   // Delete pending orders
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(OrderSelect(ticket) &&
+         OrderGetString(ORDER_SYMBOL) == _Symbol &&
+         OrderGetInteger(ORDER_MAGIC)  == 202601)
+      {
+         MqlTradeRequest req; MqlTradeResult res;
+         ZeroMemory(req); ZeroMemory(res);
+         req.action = TRADE_ACTION_REMOVE;
+         req.order  = ticket;
+         OrderSend(req, res);
+      }
+   }
+
+   // Close open positions
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(PositionSelectByTicket(ticket) &&
+         PositionGetString(POSITION_SYMBOL) == _Symbol &&
+         PositionGetInteger(POSITION_MAGIC)  == 202601)
+      {
+         MqlTradeRequest req; MqlTradeResult res;
+         ZeroMemory(req); ZeroMemory(res);
+         req.action    = TRADE_ACTION_DEAL;
+         req.symbol    = _Symbol;
+         req.volume    = PositionGetDouble(POSITION_VOLUME);
+         req.type      = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
+                         ? ORDER_TYPE_SELL : ORDER_TYPE_BUY;
+         req.position  = ticket;
+         req.price     = (req.type == ORDER_TYPE_SELL)
+                         ? SymbolInfoDouble(_Symbol, SYMBOL_BID)
+                         : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+         req.deviation = 10;
+         req.magic     = 202601;
+         OrderSend(req, res);
+      }
+   }
+
+   ExpertRemove();
+}
+
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   ParseInputs();
+   if(totalSteps == 0) { Print("No steps parsed."); return INIT_FAILED; }
+   nextStep  = 0;
+   chainDone = false;
+   PlaceNext();
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+void OnTradeTransaction(const MqlTradeTransaction& trans,
+                        const MqlTradeRequest&     request,
+                        const MqlTradeResult&      result)
+{
+   if(chainDone) return;
+
+   if(trans.type        == TRADE_TRANSACTION_ORDER_DELETE &&
+      trans.order_state == ORDER_STATE_FILLED &&
+      trans.symbol      == _Symbol)
+   {
+      Print("Fill detected — placing next step...");
+      PlaceNext();
+   }
+
+   if(trans.type   == TRADE_TRANSACTION_DEAL_ADD &&
+      trans.symbol == _Symbol)
+   {
+      if(HistoryDealSelect(trans.deal))
+      {
+         ENUM_DEAL_ENTRY entry  = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
+         long            reason = HistoryDealGetInteger(trans.deal, DEAL_REASON);
+         long            magic  = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
+
+         if(magic == 202601 &&
+            (entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY) &&
+            reason == DEAL_REASON_TP)
+         {
+            CloseAllAndStop();
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   Print("EA stopped. Reason: ", reason);
+}
